@@ -12,7 +12,7 @@ Real workload based WebAssembly engine performance benchmark suite.
 | `xml`    | ezXML 0.8.6, parse and walk a generated document |
 | `zlib`   | madler/zlib, deflate + inflate roundtrip |
 | `lua`    | Lua 5.5, word-count and pattern-matching script |
-| `ffmpeg` | FFmpeg 8.1.3 libavcodec + x264, encode or decode a 2-second random-noise clip |
+| `ffmpeg` | FFmpeg 8.1.3 libavcodec, encode or decode a generated moving-pattern clip |
 
 ## Build
 
@@ -30,5 +30,4 @@ each workload's `-D` knobs (documented at the top of `workloads/<name>.c`).
 ```
 
 Each module runs without arguments and prints one number, which must equal the
-value in `artifacts/expected.json`. The `ffmpeg` source clip is embedded in the
-module; `workloads/media/README.md` shows how it was made.
+value in `artifacts/expected.json`.

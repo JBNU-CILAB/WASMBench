@@ -81,14 +81,15 @@
       "enabled": true,
       "compile": {},
       "defines": {
-        "ENCODER": "libx264",
+        "ENCODER": "mpeg4",
         "MODE": 0,
         "ITERS": null,
+        "WIDTH": 160,
+        "HEIGHT": 90,
         "FRAMES": 48,
         "GOP": 48,
-        "PRESET": null,
-        "CRF": 23,
-        "QSCALE": 4
+        "QSCALE": 4,
+        "SEED": "0x9E3779B9"
       }
     }
   }
