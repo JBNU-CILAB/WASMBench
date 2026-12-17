@@ -1,23 +1,23 @@
-/* FFmpeg 8.1.3 (libavcodec) video encode / decode.
+/* FFmpeg 8.1.3 (libavcodec) video encode / decode over generated video.
  *
- * The input is two seconds of 160x90 random noise (workloads/media), stored in
- * the module as an H.264 stream and decoded once in setup. Every frame is new
- * noise, so prediction from neighbouring pixels or from the previous frame
- * finds little and the encoders code mostly residual.
+ * The input is generated deterministically in memory from a prebaked tileable
+ * texture and object motion vectors (ffmpeg_origin.h), with small per-frame
+ * SEED-based mutations, so motion search, intra prediction and entropy coding
+ * all see realistic work. Integer only.
  *
  * Knobs (-D):
- *   ENCODER  libx264    libx264 | mpeg4 | mpeg2video | mjpeg | prores_ks | ffv1
+ *   ENCODER  mpeg4      mpeg4 | mpeg2video | mjpeg | prores_ks | ffv1
  *   MODE     0          0 decode: encoded once in setup, decoded ITERS times
  *                         (checksum over the decoded frames)
  *                       1 encode: encoded ITERS times
  *                         (checksum over the bitstream)
  *   ITERS    64 / 8     measured iterations (MODE 0 / MODE 1)
- *   FRAMES   48         frames taken from the source video, at most 48
+ *   WIDTH    160        frame width, even
+ *   HEIGHT   90         frame height, even
+ *   FRAMES   48         frames per iteration
  *   GOP      48         keyframe interval
- *   PRESET   veryfast / medium       libx264 preset (MODE 0 / MODE 1)
- *   CRF      23         libx264 constant rate factor
  *   QSCALE   4          fixed quantizer for mpeg4, mpeg2video and mjpeg
- * SEED is not used.
+ *   SEED     0x9E3779B9 per-frame mutation RNG seed
  */
 #define BENCH_NAME "ffmpeg"
 #include "bench.h"
@@ -27,7 +27,7 @@
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
-#include "ffmpeg_video.h"
+#include "ffmpeg_origin.h"
 
 #define STR_(x) #x
 #define STR(x) STR_(x)
@@ -35,7 +35,7 @@
 #ifdef ENCODER
 #define ENCODER_NAME STR(ENCODER)
 #else
-#define ENCODER_NAME "libx264"
+#define ENCODER_NAME "mpeg4"
 #endif
 
 #ifndef MODE
@@ -50,20 +50,16 @@
 #define FRAMES 48
 #endif
 
+#ifndef WIDTH
+#define WIDTH 160
+#endif
+
+#ifndef HEIGHT
+#define HEIGHT 90
+#endif
+
 #ifndef GOP
 #define GOP 48
-#endif
-
-#ifdef PRESET
-#define PRESET_NAME STR(PRESET)
-#else
-#define PRESET_NAME (MODE == 0 ? "veryfast" : "medium")
-#endif
-
-#ifdef CRF
-#define CRF_VALUE STR(CRF)
-#else
-#define CRF_VALUE "23"
 #endif
 
 #ifndef QSCALE
@@ -71,12 +67,12 @@
 #endif
 
 
-/* Frame geometry, taken from the source video. Frames are stored as 8-bit
- * 4:2:0 with the Y, U and V planes packed back to back. */
-static int luma_width;
-static int luma_height;
-static int chroma_width;
-static int chroma_height;
+/* Frame geometry. Frames are stored as 8-bit 4:2:0 with the Y, U and V planes
+ * packed back to back. */
+static const int luma_width = WIDTH;
+static const int luma_height = HEIGHT;
+static const int chroma_width = WIDTH / 2;
+static const int chroma_height = HEIGHT / 2;
 
 static size_t luma_bytes(void) {
     return (size_t)luma_width * luma_height;
@@ -115,96 +111,108 @@ static AVCodecContext *new_decoder(enum AVCodecID id) {
 
 /* ---- source video ------------------------------------------------------ */
 
-/* Appends one decoded source frame to `video` in the packed layout. */
-static void store_source_frame(uint8_t *video, int index, const AVFrame *frame) {
-    uint8_t *y_plane = video + (size_t)index * frame_bytes();
-    uint8_t *u_plane = y_plane + luma_bytes();
-    uint8_t *v_plane = u_plane + chroma_bytes();
-
-    copy_plane(y_plane, luma_width, frame->data[0], frame->linesize[0], luma_width, luma_height);
-    copy_plane(u_plane, chroma_width, frame->data[1], frame->linesize[1], chroma_width, chroma_height);
-    copy_plane(v_plane, chroma_width, frame->data[2], frame->linesize[2], chroma_width, chroma_height);
+static uint8_t clamp_luma(int v) {
+    return (uint8_t)(v < 16 ? 16 : v > 235 ? 235 : v);
 }
 
-/* Decodes the embedded H.264 source into FRAMES packed frames. */
-static uint8_t *load_video(void) {
-    AVCodecContext *dec = new_decoder(AV_CODEC_ID_H264);
-    if (avcodec_open2(dec, dec->codec, NULL) < 0) {
-        bench_fail("cannot open h264 decoder");
+static int wrap_coord(int pos, int limit) {
+    int r = pos % limit;
+    return r < 0 ? r + limit : r;
+}
+
+static void draw_background(uint8_t *y_plane, uint8_t *u_plane, uint8_t *v_plane, int frame_idx) {
+    int px = (frame_idx * 3) & (FFMPEG_TEX_W - 1);
+    int py = (frame_idx * 2) & (FFMPEG_TEX_H - 1);
+
+    for (int y = 0; y < luma_height; y++) {
+        int ty = (y + py) & (FFMPEG_TEX_H - 1);
+        const uint8_t *tex_row = ffmpeg_tex + ty * FFMPEG_TEX_W;
+        uint8_t *out_row = y_plane + (size_t)y * luma_width;
+        int grad = y * 64 / luma_height;
+
+        for (int x = 0; x < luma_width; x++) {
+            int tx = (x + px) & (FFMPEG_TEX_W - 1);
+            int v = (tex_row[tx] * 3 / 4 + grad) & 0xff;
+            out_row[x] = (uint8_t)(16 + v * 219 / 255);
+        }
     }
 
-    AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_H264);
-    if (!parser) {
-        bench_fail("no h264 parser");
+    for (int y = 0; y < chroma_height; y++) {
+        uint8_t v_val = (uint8_t)(160 - y * 64 / chroma_height);
+        uint8_t *u_row = u_plane + (size_t)y * chroma_width;
+        uint8_t *v_row = v_plane + (size_t)y * chroma_width;
+
+        for (int x = 0; x < chroma_width; x++) {
+            u_row[x] = (uint8_t)(96 + x * 64 / chroma_width);
+            v_row[x] = v_val;
+        }
+    }
+}
+
+static void draw_object(uint8_t *y_plane, uint8_t *u_plane, uint8_t *v_plane,
+                        const FFmpegObject *obj, int frame_idx) {
+    int cx = wrap_coord((obj->ox_q8 * luma_width >> 8) + obj->vx * frame_idx, luma_width);
+    int cy = wrap_coord((obj->oy_q8 * luma_height >> 8) + obj->vy * frame_idx, luma_height);
+    int r = (obj->sz_q8 * luma_height) >> 9;
+    if (r < 2) {
+        r = 2;
     }
 
-    /* The parser may read past the end, so it needs zeroed padding. */
-    const size_t size = sizeof ffmpeg_video;
-    uint8_t *input = bench_alloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
-    memcpy(input, ffmpeg_video, size);
-    memset(input + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-
-    AVPacket *packet = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    uint8_t *video = NULL;
-    int decoded = 0;
-    size_t offset = 0;
-
-    for (;;) {
-        int at_end = (offset == size);
-
-        int used = av_parser_parse2(parser, dec, &packet->data, &packet->size,
-                                    input + offset, (int)(size - offset),
-                                    AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-        offset += (size_t)used;
-
-        int ret = 0;
-        if (packet->size > 0) {
-            ret = avcodec_send_packet(dec, packet);
-        } else if (at_end) {
-            ret = avcodec_send_packet(dec, NULL);
+    for (int y = cy - r; y < cy + r; y++) {
+        if (y < 0 || y >= luma_height) {
+            continue;
         }
-        if (ret < 0) {
-            bench_fail("source send_packet %d", ret);
-        }
+        int dy = y - cy;
+        int ty = ((dy + r) * 2) & (FFMPEG_TEX_H - 1);
 
-        while ((ret = avcodec_receive_frame(dec, frame)) == 0) {
-            if (frame->format != AV_PIX_FMT_YUV420P) {
-                bench_fail("source is not yuv420p");
+        for (int x = cx - r; x < cx + r; x++) {
+            if (x < 0 || x >= luma_width) {
+                continue;
             }
-
-            if (!video) {
-                luma_width = frame->width;
-                luma_height = frame->height;
-                chroma_width = luma_width / 2;
-                chroma_height = luma_height / 2;
-                video = bench_alloc(FRAMES * frame_bytes());
+            int dx = x - cx;
+            if (dx * dx + dy * dy > r * r) {
+                continue;
             }
-
-            if (decoded < FRAMES) {
-                store_source_frame(video, decoded, frame);
-            }
-            decoded++;
-            av_frame_unref(frame);
-        }
-
-        if (ret == AVERROR_EOF) {
-            break;
-        }
-        if (ret != AVERROR(EAGAIN)) {
-            bench_fail("source receive_frame %d", ret);
+            int tx = ((dx + r) * 2) & (FFMPEG_TEX_W - 1);
+            int luma = ffmpeg_tex[ty * FFMPEG_TEX_W + tx] / 2 + 64 + obj->lum;
+            y_plane[(size_t)y * luma_width + x] = clamp_luma(luma);
+            u_plane[(size_t)(y / 2) * chroma_width + x / 2] = obj->cu;
+            v_plane[(size_t)(y / 2) * chroma_width + x / 2] = obj->cv;
         }
     }
+}
 
-    if (decoded < FRAMES) {
-        bench_fail("source has %d frames, FRAMES is %d", decoded, FRAMES);
+static void mutate_frame(uint8_t *y_plane) {
+    size_t count = luma_bytes() / 16;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t r = crnd();
+        size_t pos = r % luma_bytes();
+        int delta = (int)((r >> 24) & 7u) - 3;
+        y_plane[pos] = clamp_luma((int)y_plane[pos] + delta);
+    }
+}
+
+/* Generates FRAMES packed 8-bit 4:2:0 frames from the prebaked origin assets. */
+static uint8_t *make_video(void) {
+    if (luma_width <= 0 || luma_height <= 0 || (luma_width & 1) || (luma_height & 1)) {
+        bench_fail("invalid dimensions %dx%d", luma_width, luma_height);
     }
 
-    free(input);
-    av_frame_free(&frame);
-    av_packet_free(&packet);
-    av_parser_close(parser);
-    avcodec_free_context(&dec);
+    corpus_seed(SEED);
+    uint8_t *video = bench_alloc((size_t)FRAMES * frame_bytes());
+
+    for (int f = 0; f < FRAMES; f++) {
+        uint8_t *y_plane = video + (size_t)f * frame_bytes();
+        uint8_t *u_plane = y_plane + luma_bytes();
+        uint8_t *v_plane = u_plane + chroma_bytes();
+
+        draw_background(y_plane, u_plane, v_plane, f);
+        for (int k = 0; k < FFMPEG_NOBJ; k++) {
+            draw_object(y_plane, u_plane, v_plane, &ffmpeg_objs[k], f);
+        }
+        mutate_frame(y_plane);
+    }
+
     return video;
 }
 
@@ -310,11 +318,6 @@ static AVCodecContext *new_encoder(void) {
     enc->flags |= AV_CODEC_FLAG_BITEXACT;
 
     switch (codec->id) {
-    case AV_CODEC_ID_H264:
-        av_opt_set(enc->priv_data, "preset", PRESET_NAME, 0);
-        av_opt_set(enc->priv_data, "crf", CRF_VALUE, 0);
-        break;
-
     case AV_CODEC_ID_MJPEG:
         enc->color_range = AVCOL_RANGE_JPEG;
         /* fall through */
@@ -479,7 +482,7 @@ static uint32_t decode(const Stream *s, uint32_t h, int *frames_out) {
 BENCH_EXPORT uint32_t runtime(void) {
     av_log_set_level(AV_LOG_ERROR);
 
-    uint8_t *video = load_video();
+    uint8_t *video = make_video();
     Stream stream = {0};
     uint32_t h = 2166136261u;
 

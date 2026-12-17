@@ -52,7 +52,7 @@ CONTAINER = os.path.join(ROOT, "container")
 # Submodules each workload needs (third_party/<dir>).
 SOURCES = {
     "sqlite": ["sqlite"], "json": ["cjson"], "btree": ["btree"], "xml": ["ezxml"],
-    "zlib": ["zlib"], "lua": ["lua"], "ffmpeg": ["ffmpeg", "x264"],
+    "zlib": ["zlib"], "lua": ["lua"], "ffmpeg": ["ffmpeg"],
 }
 
 
@@ -151,7 +151,7 @@ def build_workload(engine, base, name, opt, cflags, ldflags, defs, tmp):
          "--build-arg", f"WASMBENCH_OPT={opt}",
          # Lists go as JSON so every flag reaches the compiler as one argument.
          # Prefixed: build args become environment variables in the image, and
-         # x264/FFmpeg's configure would read a plain CFLAGS/LDFLAGS.
+         # FFmpeg's configure would read a plain CFLAGS/LDFLAGS.
          "--build-arg", f"WASMBENCH_CFLAGS={json.dumps(cflags)}",
          "--build-arg", f"WASMBENCH_LDFLAGS={json.dumps(ldflags)}",
          "--build-arg", f"WASMBENCH_DEFS={json.dumps(defs)}",
@@ -254,9 +254,9 @@ ZLIB_SRCS = ["adler32", "crc32", "deflate", "inflate", "inftrees", "inffast", "t
 
 # libavcodec with only these codecs, single-threaded and C only, so the wasm
 # and the native build run the same code.
-FF_ENCODERS = ["libx264", "mpeg4", "mpeg2video", "mjpeg", "prores_ks", "ffv1"]
-FF_DECODERS = ["h264", "mpeg4", "mpeg2video", "mjpeg", "prores", "ffv1"]
-FF_PARSERS = ["h264"]
+FF_ENCODERS = ["mpeg4", "mpeg2video", "mjpeg", "prores_ks", "ffv1"]
+FF_DECODERS = ["mpeg4", "mpeg2video", "mjpeg", "prores", "ffv1"]
+FF_PARSERS = []
 FF_WASM_CFLAGS = ["-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS"]
 FF_WASM_LIBS = ["-lwasi-emulated-signal", "-lwasi-emulated-process-clocks"]
 
@@ -297,7 +297,7 @@ def sqlite_amalgamation():
 
 
 def ffmpeg_libs(target, opt, cflags):
-    """x264 + libavcodec for one target into BLD/ffmpeg-<target>."""
+    """libavcodec for one target into BLD/ffmpeg-<target>."""
     prefix = os.path.join(BLD, f"ffmpeg-{target}")
     if target == "wasm":
         cc, ar, ranlib, nm = (WASI_CC, *(os.path.join(WASI_SDK, "bin", t)
@@ -308,58 +308,29 @@ def ffmpeg_libs(target, opt, cflags):
     key = " ".join([cc, cflags] + FF_ENCODERS + FF_DECODERS + FF_PARSERS)
     if stamp_ok(prefix, key):
         return
-    print(f"  build libavcodec + x264 ({target})", flush=True)
+    print(f"  build libavcodec ({target})", flush=True)
     shutil.rmtree(prefix, ignore_errors=True)
-    x264, ff = os.path.join(prefix, "x264"), os.path.join(prefix, "ffmpeg")
-    os.makedirs(x264)
+    ff = os.path.join(prefix, "ffmpeg")
     os.makedirs(ff)
     jobs = f"-j{os.cpu_count() or 1}"
-
-    logged([os.path.join(TP, "x264", "configure")]
-           + (["--host=wasm32-unknown-linux-gnu"] if target == "wasm" else [])
-           + [f"--prefix={prefix}", "--enable-static", "--disable-cli", "--disable-asm",
-              "--disable-thread", "--disable-opencl", f"--extra-cflags={cflags}"],
-           os.path.join(x264, "configure.log"), cwd=x264,
-           env={**os.environ, "CC": cc, "AR": ar, "RANLIB": ranlib})
-    if target == "wasm":   # wasi-libc has no malloc.h
-        cfg = os.path.join(x264, "config.h")
-        with open(cfg) as f:
-            text = f.read()
-        with open(cfg, "w") as f:
-            f.write(text.replace("#define HAVE_MALLOC_H 1", "#define HAVE_MALLOC_H 0"))
-    logged(["make", jobs], os.path.join(x264, "make.log"), cwd=x264)
-    logged(["make", "install-lib-static"], os.path.join(x264, "install.log"), cwd=x264)
 
     logged([os.path.join(TP, "ffmpeg", "configure")]
            + (["--enable-cross-compile", "--target-os=none", "--arch=wasm32", "--disable-simd128"]
               if target == "wasm" else [])
            + [f"--prefix={prefix}", f"--cc={cc}", f"--ar={ar}", f"--ranlib={ranlib}", f"--nm={nm}",
-              f"--extra-cflags={cflags} -I{prefix}/include", f"--extra-ldflags=-L{prefix}/lib",
-              "--pkg-config=pkg-config", "--pkg-config-flags=--static",
+              f"--extra-cflags={cflags}",
               "--disable-everything", "--disable-programs", "--disable-doc", "--disable-debug",
               "--disable-autodetect", "--disable-pthreads", "--disable-w32threads",
               "--disable-os2threads", "--disable-asm", "--disable-inline-asm", "--disable-network",
               "--disable-avformat", "--disable-avfilter", "--disable-avdevice",
-              "--disable-swresample", "--disable-swscale", "--enable-gpl", "--enable-libx264"]
+              "--disable-swresample", "--disable-swscale"]
            + [f"--enable-encoder={n}" for n in FF_ENCODERS]
            + [f"--enable-decoder={n}" for n in FF_DECODERS]
            + [f"--enable-parser={n}" for n in FF_PARSERS],
-           os.path.join(ff, "configure.log"), cwd=ff,
-           env={**os.environ, "PKG_CONFIG_LIBDIR": os.path.join(prefix, "lib", "pkgconfig")})
+           os.path.join(ff, "configure.log"), cwd=ff)
     logged(["make", jobs], os.path.join(ff, "make.log"), cwd=ff)
     logged(["make", "install"], os.path.join(ff, "install.log"), cwd=ff)
     write_stamp(prefix, key)
-
-
-def ffmpeg_video():
-    """The source clip as a C array: the modules read no files."""
-    d = os.path.join(BLD, "media")
-    os.makedirs(d, exist_ok=True)
-    with open(os.path.join(WL, "media", "noise_160x90.h264"), "rb") as f:
-        data = f.read()
-    rows = [",".join(str(b) for b in data[i:i + 24]) for i in range(0, len(data), 24)]
-    with open(os.path.join(d, "ffmpeg_video.h"), "w") as f:
-        f.write("static const unsigned char ffmpeg_video[] = {\n" + ",\n".join(rows) + "\n};\n")
 
 
 def prepare(name, opt, cflags):
@@ -370,7 +341,6 @@ def prepare(name, opt, cflags):
     elif name == "ffmpeg":
         ffmpeg_libs("wasm", opt, cflags)
         ffmpeg_libs("native", opt, cflags)
-        ffmpeg_video()
 
 
 def workload_args(name):
@@ -386,7 +356,7 @@ def workload_args(name):
         "xml": ["-DEZXML_NOMMAP", "-I", t("ezxml"), w("xml.c"), t("ezxml", "ezxml.c")],
         "zlib": ["-I", t("zlib"), w("zlib.c")] + [t("zlib", f + ".c") for f in ZLIB_SRCS],
         "lua": LUA_FLAGS + ["-I", t("lua"), w("lua.c"), t("lua", "onelua.c")],
-        "ffmpeg": ["-I", os.path.join(BLD, "media"), w("ffmpeg.c")],
+        "ffmpeg": [w("ffmpeg.c")],
     }[name]
 
 
@@ -397,7 +367,7 @@ def link_args(name, target):
         p = os.path.join(BLD, f"ffmpeg-{target}")
         # 1 MB stack: wasm-ld's default 64 KB overflows in some encoders (ffv1
         # encode, measured), which a native run with its 8 MB stack never shows.
-        return (["-I", f"{p}/include", "-L", f"{p}/lib", "-lavcodec", "-lx264", "-lavutil", "-lm"]
+        return (["-I", f"{p}/include", "-L", f"{p}/lib", "-lavcodec", "-lavutil", "-lm"]
                 + (FF_WASM_LIBS + ["-Wl,-z,stack-size=1048576"] if target == "wasm" else []))
     return []
 
